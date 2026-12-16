@@ -774,3 +774,155 @@ def test_slow_control_refresh_does_not_block_cached_safety_or_source_reads(monke
     assert gate.debug()["projector_active_gate_error"] == "HA unavailable"
     assert source.source() == "new.mp4"
     assert source.debug()["source_video_error"] == "HA unavailable"
+
+
+def test_status_only_recovers_from_transient_source_capture_error(monkeypatch) -> None:
+    clock = [10.0]
+    monkeypatch.setattr(overlay_server.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(overlay_server.time, "time", lambda: clock[0] + 90.0)
+    monkeypatch.setattr(
+        overlay_server.time,
+        "sleep",
+        lambda seconds: clock.__setitem__(0, clock[0] + max(0.0, float(seconds))),
+    )
+
+    class FakeSourceVideo:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def debug(self) -> dict[str, object]:
+            return {
+                "source_video_entity": "input_text.cat_projector_video_url",
+                "source_video": "http://ha/local/cat-tv/a.mp4",
+                "source_video_error": None,
+            }
+
+    class FakeCapture:
+        def release(self) -> None:
+            pass
+
+    worker_ready = threading.Event()
+
+    def fake_safety_worker(args, *, runtime) -> None:
+        runtime.update_snapshot(
+            overlay_server.SafetyComputationSnapshot(
+                result=overlay_server.SafetyOverlayResult("no_person"),
+                people=[],
+                camera_image=None,
+                camera_error=None,
+                performance={"safety_worker_idle": False},
+                updated_at=10.0,
+                updated_at_wall=100.0,
+            )
+        )
+        worker_ready.set()
+        pause = threading.Event()
+        while not runtime.should_stop():
+            pause.wait(0.01)
+
+    open_calls = 0
+
+    def flaky_open(source: str):
+        nonlocal open_calls
+        open_calls += 1
+        if open_calls == 1:
+            raise RuntimeError("cannot open source video: network down")
+        return FakeCapture()
+
+    monkeypatch.setattr(overlay_server, "ProjectorSourceVideo", FakeSourceVideo)
+    monkeypatch.setattr(overlay_server, "_run_safety_worker", fake_safety_worker)
+    monkeypatch.setattr(overlay_server, "_open_video_capture", flaky_open)
+    monkeypatch.setattr(
+        overlay_server,
+        "_frame_from_capture",
+        lambda capture, *, source_size: Image.new("RGB", source_size, "black"),
+    )
+
+    args = overlay_server.parse_args(["--source-video", "http://ha/local/cat-tv/a.mp4", "--source-size", "64x64", "--status-only"])
+    state = overlay_server.SafetyOverlayState()
+    stop_event = threading.Event()
+    recorded_updates: list[dict[str, object]] = []
+    original_update = state.update
+
+    def capture_update(result, **kwargs):
+        if not worker_ready.is_set():
+            worker_ready.wait(1.0)
+        original_update(result, **kwargs)
+        perf = dict(kwargs.get("performance") or {})
+        recorded_updates.append(perf)
+        if worker_ready.is_set() and perf.get("source_capture_error") is None and int(perf.get("frame_index") or 0) >= 1:
+            stop_event.set()
+        if len(recorded_updates) > 500:
+            stop_event.set()
+
+    monkeypatch.setattr(state, "update", capture_update)
+    overlay_server._run_status_only(args, state=state, stop_event=stop_event)
+
+    errors = [u.get("source_capture_error") for u in recorded_updates if u.get("source_capture_error") is not None]
+    assert "cannot open source video: network down" in errors
+    assert open_calls >= 2
+    assert recorded_updates[-1]["source_capture_error"] is None
+    assert recorded_updates[-1]["frame_index"] >= 1
+
+
+def test_status_only_raises_when_safety_worker_exits(monkeypatch) -> None:
+    class FakeSourceVideo:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def debug(self) -> dict[str, object]:
+            return {
+                "source_video_entity": None,
+                "source_video": "source.mp4",
+                "source_video_error": None,
+            }
+
+    exited = threading.Event()
+
+    def dead_worker(args, *, runtime) -> None:
+        exited.set()
+
+    monkeypatch.setattr(overlay_server, "ProjectorSourceVideo", FakeSourceVideo)
+    monkeypatch.setattr(overlay_server, "_run_safety_worker", dead_worker)
+
+    args = overlay_server.parse_args(["--source-video", "source.mp4", "--status-only"])
+    args.inactive_status_interval = 0.01
+    state = overlay_server.SafetyOverlayState()
+
+    def wait_until_dead(seconds: float) -> None:
+        exited.wait(1.0)
+
+    monkeypatch.setattr(overlay_server.time, "sleep", wait_until_dead)
+    with pytest.raises(RuntimeError, match="safety worker thread exited"):
+        overlay_server._run_status_only(args, state=state)
+
+
+@pytest.mark.parametrize("delay_seconds", [0.0, 0.05])
+def test_serve_exits_nonzero_when_worker_crashes(tmp_path, monkeypatch, capsys, delay_seconds) -> None:
+    args = overlay_server.parse_args(
+        ["--source-video", "source.mp4", "--status-only", "--host", "127.0.0.1", "--port", "0", "--output-dir", str(tmp_path)]
+    )
+
+    def crashing_status_only(*call_args, **call_kwargs) -> None:
+        if delay_seconds > 0:
+            overlay_server.time.sleep(delay_seconds)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(overlay_server, "_run_status_only", crashing_status_only)
+    exit_code = overlay_server.serve(args)
+    captured = capsys.readouterr()
+
+    assert exit_code == 1
+    assert "boom" in captured.err

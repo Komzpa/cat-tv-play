@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from dataclasses import asdict, dataclass, field
 from email.parser import BytesHeaderParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -1710,7 +1711,13 @@ def _run_safety_samples(
             time.sleep(args.camera_sample_interval - elapsed)
 
 
-def _run_renderer(args: argparse.Namespace, *, output_dir: Path, state: SafetyOverlayState) -> None:
+def _run_renderer(
+    args: argparse.Namespace,
+    *,
+    output_dir: Path,
+    state: SafetyOverlayState,
+    stop_event: threading.Event | None = None,
+) -> None:
     capture = _open_video_capture(str(args.source_video))
     ffmpeg = _start_ffmpeg_hls(
         output_dir=output_dir,
@@ -1729,7 +1736,9 @@ def _run_renderer(args: argparse.Namespace, *, output_dir: Path, state: SafetyOv
     last_status_monotonic = time.monotonic()
 
     try:
-        while True:
+        while stop_event is None or not stop_event.is_set():
+            if not safety_worker.is_alive():
+                raise RuntimeError("safety worker thread exited")
             started = time.monotonic()
             frame_index += 1
             source_frame = _frame_from_capture(capture, source_size=args.source_size)
@@ -1785,9 +1794,15 @@ def _run_renderer(args: argparse.Namespace, *, output_dir: Path, state: SafetyOv
         capture.release()
 
 
-def _run_status_only(args: argparse.Namespace, *, state: SafetyOverlayState) -> None:
+def _run_status_only(
+    args: argparse.Namespace,
+    *,
+    state: SafetyOverlayState,
+    stop_event: threading.Event | None = None,
+) -> None:
     capture: Any | None = None
     active_source_video: str | None = None
+    source_capture_error: str | None = None
     status_interval = 1.0 / max(1, args.fps)
     source_interval = 1.0 / max(1, args.source_tracking_fps)
     runtime = SafetyRuntime()
@@ -1808,25 +1823,41 @@ def _run_status_only(args: argparse.Namespace, *, state: SafetyOverlayState) -> 
     next_source_at = 0.0
 
     try:
-        while True:
+        while stop_event is None or not stop_event.is_set():
+            if not safety_worker.is_alive():
+                raise RuntimeError("safety worker thread exited")
             started = time.monotonic()
             snapshot = runtime.snapshot()
             worker_idle = bool(snapshot.performance.get("safety_worker_idle"))
             source_debug = source_video.debug()
             if not worker_idle and started >= next_source_at:
                 selected_source_video = source_debug["source_video"]
-                if capture is None or selected_source_video != active_source_video:
+                try:
+                    if capture is None or selected_source_video != active_source_video:
+                        if capture is not None:
+                            capture.release()
+                            capture = None
+                        capture = _open_video_capture(selected_source_video)
+                        active_source_video = selected_source_video
+                        frame_index = 0
+                    frame_index += 1
+                    source_frame = _frame_from_capture(capture, source_size=args.source_size)
+                    runtime.update_source_frame(source_frame, frame_index, active_source_video)
+                    source_capture_error = None
+                    next_source_at = started + source_interval
+                    snapshot = runtime.snapshot()
+                except Exception as exc:
                     if capture is not None:
-                        capture.release()
-                    capture = _open_video_capture(selected_source_video)
-                    active_source_video = selected_source_video
-                    frame_index = 0
-                frame_index += 1
-                source_frame = _frame_from_capture(capture, source_size=args.source_size)
-                runtime.update_source_frame(source_frame, frame_index, active_source_video)
-                next_source_at = started + source_interval
-                snapshot = runtime.snapshot()
+                        try:
+                            capture.release()
+                        except Exception:
+                            pass
+                        capture = None
+                    active_source_video = None
+                    source_capture_error = str(exc)
+                    next_source_at = started + max(source_interval, 2.0)
             elif worker_idle:
+                source_capture_error = None
                 next_source_at = started + source_interval
             finished = time.monotonic()
             status_interval_ms = (finished - last_status_monotonic) * 1000.0
@@ -1848,6 +1879,7 @@ def _run_status_only(args: argparse.Namespace, *, state: SafetyOverlayState) -> 
                 "safety_result_age_ms": safety_age_ms,
                 "max_active_overlay_age_ms": round(args.max_active_overlay_age * 1000.0, 1),
                 "hls_encoder_enabled": False,
+                "source_capture_error": source_capture_error,
                 **source_debug,
             }
             state.update(
@@ -1992,18 +2024,6 @@ def serve(args: argparse.Namespace) -> int:
     output_root = args.output_dir or Path(tempfile.mkdtemp(prefix="cat-projector-safety-hls-"))
     output_root.mkdir(parents=True, exist_ok=True)
     state = SafetyOverlayState()
-    if args.status_only:
-        worker = threading.Thread(target=_run_status_only, args=(args,), kwargs={"state": state})
-        worker.daemon = True
-        worker.start()
-    else:
-        worker = threading.Thread(
-            target=_run_renderer,
-            args=(args,),
-            kwargs={"output_dir": output_root, "state": state},
-        )
-        worker.daemon = True
-        worker.start()
 
     handler = lambda *handler_args, **kwargs: OverlayRequestHandler(  # noqa: E731
         *handler_args,
@@ -2012,6 +2032,31 @@ def serve(args: argparse.Namespace) -> int:
     )
     OverlayRequestHandler.state = state
     httpd = ThreadingHTTPServer((args.host, args.port), handler)
+    serve_lock = threading.Lock()
+    serving = False
+    worker_errors: list[BaseException] = []
+    worker_exited = threading.Event()
+    shutdown_requested = threading.Event()
+
+    def _run_worker() -> None:
+        try:
+            if args.status_only:
+                _run_status_only(args, state=state, stop_event=shutdown_requested)
+            else:
+                _run_renderer(args, output_dir=output_root, state=state, stop_event=shutdown_requested)
+        except BaseException as exc:
+            worker_errors.append(exc)
+            traceback.print_exc(file=sys.stderr)
+        finally:
+            with serve_lock:
+                worker_exited.set()
+                need_shutdown = serving and not shutdown_requested.is_set()
+            if need_shutdown:
+                httpd.shutdown()
+
+    worker = threading.Thread(target=_run_worker, daemon=True)
+    worker.start()
+
     if args.status_only:
         print(
             f"cat_projector_safety_overlay status-only listening on http://{args.host}:{args.port}/status.json",
@@ -2020,7 +2065,21 @@ def serve(args: argparse.Namespace) -> int:
     else:
         print(f"cat_projector_safety_overlay listening on http://{args.host}:{args.port}/stream.m3u8", flush=True)
     print(f"status: http://{args.host}:{args.port}/status.json", flush=True)
-    httpd.serve_forever()
+    try:
+        with serve_lock:
+            should_serve = not worker_exited.is_set()
+            if should_serve:
+                serving = True
+        if should_serve:
+            httpd.serve_forever()
+    finally:
+        with serve_lock:
+            shutdown_requested.set()
+        httpd.server_close()
+    if worker_errors or worker_exited.is_set():
+        if not worker_errors:
+            print("cat_projector_safety_overlay worker exited unexpectedly", file=sys.stderr, flush=True)
+        return 1
     return 0
 
 
